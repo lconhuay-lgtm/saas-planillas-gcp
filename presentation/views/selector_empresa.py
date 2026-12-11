@@ -19,6 +19,7 @@ from infrastructure.database.connection import get_db
 from infrastructure.database.models import Empresa, Usuario
 from infrastructure.services.sunat_api import consultar_dni_sunat
 from presentation.components.busqueda import filtrar_empresas
+from presentation.session_state import limpiar_resultados_beneficios
 
 def render():
     st.title("🗄️ Panel de Control Multi-Empresa")
@@ -278,6 +279,7 @@ def render():
                             # Limpiar cache de locadores por periodo
                             keys_to_del = [k for k in st.session_state.keys() if k.startswith('res_honorarios_')]
                             for k in keys_to_del: st.session_state.pop(k, None)
+                            limpiar_resultados_beneficios()
 
                             st.session_state['empresa_activa_id'] = emp.id
                             st.session_state['empresa_activa_nombre'] = emp.razon_social

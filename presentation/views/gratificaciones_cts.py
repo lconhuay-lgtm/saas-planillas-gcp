@@ -35,6 +35,10 @@ from core.use_cases.calculo_beneficios_sociales import (
     extras_computables_regulares,
     OPCIONES_GRATI_VOLUNTARIA,
 )
+from core.use_cases.registro_gratificacion import (
+    registrar_gratificaciones,
+    historial_gratificaciones,
+)
 from infrastructure.repositories.repo_beneficios import (
     cargar_parametro_vigente,
     cargar_variables_rango,
@@ -658,6 +662,7 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
         st.session_state['_grati_periodo_pago'] = periodo_pago
         st.session_state['_grati_semestre']    = semestre
         st.session_state['_grati_anio']        = anio
+        st.session_state.pop('_grati_mensaje', None)
 
     # ── Resultado y acciones (solo si ya se calculó) ──────────────────────────
     # Se dibuja desde la sesión, fuera del botón "Calcular", para que la tabla no
@@ -670,7 +675,28 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
     df_show_saved = pd.DataFrame([{k: v for k, v in f.items() if not k.startswith('_')}
                                    for f in filas])
 
-    st.caption(f"Resultado del cálculo — pago **{periodo_pago_saved}**")
+    # Estado frente a lo que ya está guardado en la base (vale aunque sea otra sesión).
+    db_h = SessionLocal()
+    try:
+        guardado = {h['trabajador_id']: h['monto']
+                    for h in historial_gratificaciones(db_h, empresa_id)
+                    if h['periodo_key'] == periodo_pago_saved}
+    finally:
+        db_h.close()
+    calculado = {f['_trabajador_id']: round(f['_monto_grati'], 2)
+                 for f in filas if f['_aplica'] and f['_monto_grati'] > 0}
+    ya_registrada = bool(calculado) and all(
+        abs(guardado.get(t_id, 0) - monto) < 0.01 for t_id, monto in calculado.items())
+
+    st.caption(f"Resultado del cálculo — pago **{periodo_pago_saved}**"
+               + (" · ✅ **Ya registrada**" if ya_registrada else ""))
+    if st.session_state.get('_grati_mensaje'):
+        st.success(st.session_state['_grati_mensaje'])
+    elif guardado and not ya_registrada:
+        st.warning(
+            f"Ya hay gratificaciones guardadas en **{periodo_pago_saved}** que no coinciden con "
+            "este cálculo (vea el historial abajo). Si presiona Registrar, se reemplazan."
+        )
     total_grati = sum(f['_monto_grati'] for f in filas if f['_aplica'])
     total_bono  = sum(f['Bono Ext.']    for f in filas if f['_aplica'])
     m1, m2, m3 = st.columns(3)
@@ -699,6 +725,7 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
                      use_container_width=True, key="btn_reg_grati",
                      help=f"Guarda los montos en las variables del período {periodo_pago_saved}"):
         db2 = SessionLocal()
+        registrado_ok = False
         try:
             if planilla_cerrada(db2, empresa_id, periodo_pago_saved):
                 st.error(
@@ -706,39 +733,59 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
                     "Un Supervisor debe reabrirla antes de registrar gratificaciones."
                 )
                 return
-            registrados = 0
-            for f in filas:
-                if not f['_aplica'] or f['_monto_grati'] <= 0:
-                    continue
-                v = db2.query(VariablesMes).filter_by(
-                    empresa_id=empresa_id,
-                    trabajador_id=f['_trabajador_id'],
-                    periodo_key=periodo_pago_saved,
-                ).first()
-                if not v:
-                    v = VariablesMes(
-                        empresa_id=empresa_id,
-                        trabajador_id=f['_trabajador_id'],
-                        periodo_key=periodo_pago_saved,
-                    )
-                    db2.add(v)
-                    db2.flush()
-                cj = json.loads(v.conceptos_json or '{}')
-                cj[f['_concepto_key']] = round(f['_monto_grati'], 2)
-                v.conceptos_json = json.dumps(cj)
-                registrados += 1
-            db2.commit()
-            st.success(
+            registrados = registrar_gratificaciones(
+                db2, empresa_id, periodo_pago_saved, filas,
+                usuario=st.session_state.get('usuario_logueado'),
+            )
+            st.session_state['_grati_mensaje'] = (
                 f"✅ Gratificaciones registradas para {registrados} trabajador(es) "
                 f"en el período **{periodo_pago_saved}**. "
                 f"La Bonificación Extraordinaria se calculará automáticamente en Cálculo de Planilla."
             )
-            st.session_state['_grati_filas'] = None
+            registrado_ok = True
         except Exception as e:
             db2.rollback()
             st.error(f"Error al registrar: {e}")
         finally:
             db2.close()
+        if registrado_ok:
+            st.rerun()  # redibuja con la marca "Ya registrada" y el historial al día
+
+
+def _render_historial_gratificaciones(empresa_id: int, empresa_nombre: str):
+    st.markdown("---")
+    st.markdown("##### Historial de Gratificaciones Registradas")
+    db = SessionLocal()
+    try:
+        historial = historial_gratificaciones(db, empresa_id)
+    finally:
+        db.close()
+    if not historial:
+        st.info("Sin gratificaciones registradas aún.")
+        return
+
+    periodos = list(dict.fromkeys(h['periodo_key'] for h in historial))
+    periodo = st.selectbox("Período de pago", periodos, key=f"grati_hist_periodo_{empresa_id}")
+    filas = [h for h in historial if h['periodo_key'] == periodo]
+    estado = filas[0]['estado_planilla']
+    st.caption(
+        f"{len(filas)} trabajador(es) · Total S/ {sum(h['monto'] for h in filas):,.2f} · "
+        f"Planilla {periodo}: **{estado or 'aún sin calcular'}**"
+    )
+    df = pd.DataFrame([{
+        'Trabajador':     h['trabajador'],
+        'DNI':            h['dni'],
+        'Gratificación':  h['monto'],
+        'Registrada el':  h['fecha'] or '—',
+        'Registrada por': h['usuario'] or '—',
+    } for h in filas])
+    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.download_button(
+        "📊 Descargar historial (Excel)",
+        data=_excel_beneficios(df, f"Gratificaciones registradas {periodo} — {empresa_nombre}"),
+        file_name=f"Gratificaciones_registradas_{periodo}.xlsx",
+        key="dl_grati_hist",
+    )
 
 
 # ── Tab 2: CTS ────────────────────────────────────────────────────────────────
@@ -1234,6 +1281,7 @@ def render():
     with tab_grati:
         _render_tab_gratificaciones(empresa_id, empresa_nombre,
                                      regimen_empresa, fecha_acogimiento)
+        _render_historial_gratificaciones(empresa_id, empresa_nombre)
 
     with tab_cts:
         _render_tab_cts(empresa_id, empresa_nombre,

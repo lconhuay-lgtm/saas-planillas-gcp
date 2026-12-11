@@ -1,0 +1,137 @@
+"""
+Registro de gratificaciones: guarda una sola vez, deja historial, la pantalla conserva el
+resultado y no permite registrar trabajadores de otra empresa.
+
+SEGURIDAD: usa SQLite temporal y se salta si el motor no es SQLite (el .env apunta a la base real).
+"""
+import datetime
+import json
+import os
+import tempfile
+
+import pytest
+
+pytest.importorskip("sqlalchemy")
+pytest.importorskip("streamlit")
+
+os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "test_reg_grati.db")
+
+from infrastructure.database import connection  # noqa: E402
+
+if not str(connection.engine.url).startswith("sqlite"):
+    pytest.skip("El motor no es SQLite: se omite para no tocar una base real.", allow_module_level=True)
+
+from infrastructure.database import models as m  # noqa: E402
+from core.use_cases import registro_gratificacion as rg  # noqa: E402
+
+
+@pytest.fixture
+def db():
+    m.Base.metadata.drop_all(bind=connection.engine)
+    m.Base.metadata.create_all(bind=connection.engine)
+    s = connection.SessionLocal()
+    for eid, ruc in ((1, "20000000001"), (2, "20000000002")):
+        s.add(m.Empresa(id=eid, ruc=ruc, razon_social=f"EMPRESA {eid}", regimen_laboral="Régimen General"))
+        s.add(m.Trabajador(id=eid * 10, empresa_id=eid, num_doc=str(eid) * 8, nombres=f"TRABAJADOR {eid}",
+                           sueldo_base=3000.0, situacion="ACTIVO", tipo_contrato="PLANILLA",
+                           fecha_ingreso=datetime.date(2025, 1, 1)))
+    s.add(m.ParametroLegal(**_parametros(1)))
+    s.commit()
+    yield s
+    s.close()
+
+
+def _parametros(empresa_id):
+    columnas = m.ParametroLegal.__table__.columns
+    datos = {c.name: 0.0 for c in columnas
+             if not c.nullable and c.default is None and not c.primary_key}
+    datos.update(empresa_id=empresa_id, periodo_key="01-2026", rmv=1130.0)
+    return datos
+
+
+def _fila(trabajador_id, monto):
+    return {'_trabajador_id': trabajador_id, '_monto_grati': monto, '_aplica': True,
+            '_concepto_key': rg.CONCEPTO_GRATI}
+
+
+def test_registrar_dos_veces_reemplaza_y_no_duplica(db):
+    assert rg.registrar_gratificaciones(db, 1, "12-2026", [_fila(10, 3000.0)], usuario="ana") == 1
+    rg.registrar_gratificaciones(db, 1, "12-2026", [_fila(10, 3000.0)], usuario="ana")
+
+    assert db.query(m.VariablesMes).count() == 1
+    (h,) = rg.historial_gratificaciones(db, 1)
+    assert (h['periodo_key'], h['monto'], h['usuario']) == ("12-2026", 3000.0, "ana")
+    assert h['fecha'] and h['estado_planilla'] is None
+
+
+def test_conserva_otros_conceptos_del_mes(db):
+    db.add(m.VariablesMes(empresa_id=1, trabajador_id=10, periodo_key="12-2026",
+                          conceptos_json=json.dumps({"BONO": 50.0})))
+    db.commit()
+    rg.registrar_gratificaciones(db, 1, "12-2026", [_fila(10, 3000.0)])
+    cj = json.loads(db.query(m.VariablesMes).one().conceptos_json)
+    assert cj["BONO"] == 50.0 and cj[rg.CONCEPTO_GRATI] == 3000.0
+
+
+def test_rechaza_trabajador_de_otra_empresa_sin_guardar_nada(db):
+    with pytest.raises(ValueError, match="otra empresa"):
+        rg.registrar_gratificaciones(db, 2, "12-2026", [_fila(20, 100.0), _fila(10, 3000.0)])
+    assert db.query(m.VariablesMes).count() == 0
+
+
+def test_historial_ordena_por_fecha_e_incluye_registros_antiguos(db):
+    for pk in ("12-2025", "07-2026"):
+        db.add(m.VariablesMes(empresa_id=1, trabajador_id=10, periodo_key=pk,
+                              conceptos_json=json.dumps({rg.CONCEPTO_GRATI: 1000.0})))
+    db.commit()
+    h = rg.historial_gratificaciones(db, 1)
+    assert [x['periodo_key'] for x in h] == ["07-2026", "12-2025"]
+    assert h[0]['fecha'] is None
+    assert rg.historial_gratificaciones(db, 2) == []
+
+
+def _app():
+    from presentation.views import gratificaciones_cts
+    gratificaciones_cts.render()
+
+
+def test_pantalla_conserva_resultado_despues_de_registrar(db):
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_function(_app, default_timeout=60)
+    at.session_state['empresa_activa_id'] = 1
+    at.session_state['empresa_activa_nombre'] = "EMPRESA 1"
+    at.session_state['usuario_logueado'] = "ana"
+    at.run()
+    at.button(key="btn_calc_grati").click().run()
+    assert not at.exception
+    at.button(key="btn_reg_grati").click().run()
+
+    assert not at.exception
+    assert at.session_state['_grati_filas']
+    assert any("Ya registrada" in c.value for c in at.caption)
+    assert any("Gratificaciones registradas para 1" in s.value for s in at.success)
+    at.run()  # equivale al redibujado que provoca una descarga
+    assert any("Ya registrada" in c.value for c in at.caption)
+    assert any("Historial de Gratificaciones" in md.value for md in at.markdown)
+    assert db.query(m.VariablesMes).count() == 1
+
+
+def _app_limpiar():
+    import streamlit as st
+    from presentation.session_state import limpiar_resultados_beneficios
+    limpiar_resultados_beneficios()
+    st.write("ok")
+
+
+def test_cambiar_de_empresa_borra_los_calculos_en_pantalla():
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_function(_app_limpiar)
+    for k in ('_grati_filas', '_grati_mensaje', '_cts_filas', '_cts_envios', 'otra_cosa'):
+        at.session_state[k] = 1
+    at.run()
+    assert not at.exception
+    for k in ('_grati_filas', '_grati_mensaje', '_cts_filas', '_cts_envios'):
+        assert k not in at.session_state
+    assert 'otra_cosa' in at.session_state
