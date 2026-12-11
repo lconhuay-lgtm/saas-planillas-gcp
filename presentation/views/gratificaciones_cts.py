@@ -67,6 +67,23 @@ C_GRAY  = colors.HexColor("#64748B")
 C_WHITE = colors.white
 
 
+def _nombre_para_documento(t) -> str:
+    """«APELLIDOS, NOMBRES» para los PDF. El campo `nombres` del Maestro de Personal ya
+    guarda el nombre completo (apellidos + nombres), así que NO se le vuelven a anteponer
+    los apellidos: solo se separan con una coma."""
+    completo = (t.nombres or '').strip()
+    apellidos = " ".join(p for p in [(getattr(t, 'apellido_paterno', '') or '').strip(),
+                                     (getattr(t, 'apellido_materno', '') or '').strip()] if p)
+    if not apellidos:
+        return completo
+    if completo.upper().startswith(apellidos.upper()):
+        solo_nombres = completo[len(apellidos):].strip()
+        return f"{apellidos}, {solo_nombres}" if solo_nombres else apellidos
+    if apellidos.upper() in completo.upper():
+        return completo  # los apellidos ya van dentro del nombre; no se repiten
+    return f"{apellidos}, {completo}"  # registro antiguo: `nombres` tenía solo los nombres
+
+
 # ── Helpers período grati ↔ período CTS ────────────────────────────────────────
 
 def _grati_periodo_key(periodo_cts: str, anio_dep: int) -> str:
@@ -308,11 +325,7 @@ def generar_pdf_liquidacion_cts_individual(
             continue
 
         # Datos trabajador
-        nombre_completo = t.nombres
-        ap_pat = getattr(t, 'apellido_paterno', '') or ''
-        ap_mat = getattr(t, 'apellido_materno', '') or ''
-        if ap_pat or ap_mat:
-            nombre_completo = f"{ap_pat} {ap_mat}, {t.nombres}".strip(', ')
+        nombre_completo = _nombre_para_documento(t)
         tipo_doc_label = {'01': 'DNI', '04': 'CE'}.get(
             getattr(t, 'tipo_documento', '01') or '01', 'Doc.')
         fecha_ing_str = (t.fecha_ingreso.strftime('%d/%m/%Y')
@@ -588,11 +601,7 @@ def generar_pdf_constancia_gratificacion(
         t = db_session.query(Trabajador).get(f['_trabajador_id'])
         if not t:
             continue
-        nombre = t.nombres
-        ap_pat = getattr(t, 'apellido_paterno', '') or ''
-        ap_mat = getattr(t, 'apellido_materno', '') or ''
-        if ap_pat or ap_mat:
-            nombre = f"{ap_pat} {ap_mat}, {t.nombres}".strip(', ')
+        nombre = _nombre_para_documento(t)
         tipo_doc = {'01': 'DNI', '04': 'CE'}.get(getattr(t, 'tipo_documento', '01') or '01', 'Doc.')
 
         sub = [p for p in [f"RUC: {empresa_ruc}" if empresa_ruc else '', empresa_domicilio,

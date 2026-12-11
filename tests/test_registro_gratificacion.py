@@ -203,3 +203,19 @@ def test_cts_registrado_se_puede_cargar_sin_recalcular(db):
     assert not at.exception
     assert at.session_state['_cts_filas'][0]['_monto_cts'] == 1750.0
     assert any("depósitos registrados" in c.value for c in at.caption)
+
+
+def test_nombre_en_pdf_no_repite_apellidos():
+    from types import SimpleNamespace as T
+    from presentation.views.gratificaciones_cts import _nombre_para_documento as n
+
+    # `nombres` ya trae el nombre completo: los apellidos no se repiten
+    assert n(T(nombres="SALAS RIVERA ROXANA LORENA", apellido_paterno="SALAS",
+               apellido_materno="RIVERA")) == "SALAS RIVERA, ROXANA LORENA"
+    # registro antiguo: `nombres` solo tenía los nombres
+    assert n(T(nombres="ROXANA LORENA", apellido_paterno="SALAS",
+               apellido_materno="RIVERA")) == "SALAS RIVERA, ROXANA LORENA"
+    # apellidos al final o sin apellidos separados: se deja tal cual
+    assert n(T(nombres="ROXANA SALAS RIVERA", apellido_paterno="SALAS",
+               apellido_materno="RIVERA")) == "ROXANA SALAS RIVERA"
+    assert n(T(nombres="JUAN PEREZ", apellido_paterno=None, apellido_materno=None)) == "JUAN PEREZ"
