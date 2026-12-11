@@ -535,6 +535,150 @@ def generar_pdf_liquidacion_cts_individual(
     return buf
 
 
+def generar_pdf_constancia_gratificacion(
+    filas: list,
+    empresa_nombre: str,
+    empresa_ruc: str,
+    empresa_domicilio: str,
+    empresa_rep: str,
+    semestre_label: str,
+    periodo_pago: str,
+    db_session,
+) -> io.BytesIO:
+    """
+    PDF multi-página: una constancia informativa de gratificación legal por trabajador.
+    No reemplaza la boleta de pago, donde la gratificación figura como ingreso del mes.
+    """
+    buf = io.BytesIO()
+    PAGE_W, PAGE_H = A4
+    doc = SimpleDocTemplate(buf, pagesize=A4,
+                            leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=36)
+    W = PAGE_W - 72
+
+    st_emp  = ParagraphStyle('Emp',  fontName='Helvetica-Bold', fontSize=15, textColor=C_WHITE, leading=18)
+    st_sub  = ParagraphStyle('Sub',  fontName='Helvetica',      fontSize=8,  textColor=C_GRAY,  leading=11)
+    st_tit  = ParagraphStyle('Tit',  fontName='Helvetica-Bold', fontSize=12, textColor=C_NAVY,
+                              alignment=TA_CENTER, spaceAfter=2)
+    st_per  = ParagraphStyle('Per',  fontName='Helvetica',      fontSize=10, textColor=C_STEEL,
+                              alignment=TA_CENTER)
+    st_lbl  = ParagraphStyle('Lbl',  fontName='Helvetica-Bold', fontSize=8,  textColor=C_WHITE, leading=11)
+    st_val  = ParagraphStyle('Val',  fontName='Helvetica',      fontSize=8,  textColor=C_NAVY,  leading=11)
+    st_row  = ParagraphStyle('Row',  fontName='Helvetica',      fontSize=8,  textColor=C_NAVY,  leading=11)
+    st_bold = ParagraphStyle('Bold', fontName='Helvetica-Bold', fontSize=9,  textColor=C_NAVY,  leading=12)
+    st_foot = ParagraphStyle('Foot', fontName='Helvetica',      fontSize=7,  textColor=C_GRAY,  leading=10)
+
+    mes_pago = int(periodo_pago[:2])
+    fecha_limite = f"15 de {'Julio' if mes_pago == 7 else 'Diciembre'} de {periodo_pago[3:]}"
+
+    def _m(v):
+        try:
+            return f"S/  {float(v):,.2f}"
+        except (TypeError, ValueError):
+            return "S/  0.00"
+
+    def _fila(label, valor, bold=False):
+        s_v = ParagraphStyle('v', fontName='Helvetica-Bold' if bold else 'Helvetica',
+                             fontSize=9 if bold else 8, textColor=C_NAVY, alignment=TA_RIGHT, leading=12)
+        return [Paragraph(label, st_bold if bold else st_row), Paragraph(str(valor), s_v)]
+
+    elementos = []
+    for f in filas:
+        if not f.get('_aplica') or (f.get('_monto_grati') or 0) <= 0:
+            continue
+        t = db_session.query(Trabajador).get(f['_trabajador_id'])
+        if not t:
+            continue
+        nombre = t.nombres
+        ap_pat = getattr(t, 'apellido_paterno', '') or ''
+        ap_mat = getattr(t, 'apellido_materno', '') or ''
+        if ap_pat or ap_mat:
+            nombre = f"{ap_pat} {ap_mat}, {t.nombres}".strip(', ')
+        tipo_doc = {'01': 'DNI', '04': 'CE'}.get(getattr(t, 'tipo_documento', '01') or '01', 'Doc.')
+
+        sub = [p for p in [f"RUC: {empresa_ruc}" if empresa_ruc else '', empresa_domicilio,
+                           f"Rep. Legal: {empresa_rep}" if empresa_rep else ''] if p]
+        t_hdr = Table([[Paragraph(empresa_nombre.upper(), st_emp)],
+                       [Paragraph("  |  ".join(sub), st_sub)]], colWidths=[W])
+        t_hdr.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), C_NAVY), ('LEFTPADDING', (0, 0), (-1, -1), 10),
+            ('TOPPADDING', (0, 0), (0, 0), 8), ('BOTTOMPADDING', (0, 1), (-1, -1), 8),
+            ('TOPPADDING', (0, 1), (-1, -1), 2),
+        ]))
+
+        W_lbl = 120
+        W_val = W / 2 - W_lbl
+        t_trab = Table([
+            [Paragraph('Apellidos y Nombres', st_lbl), Paragraph(nombre, st_val),
+             Paragraph(tipo_doc, st_lbl), Paragraph(t.num_doc, st_val)],
+            [Paragraph('Cargo', st_lbl), Paragraph(getattr(t, 'cargo', '') or '—', st_val),
+             Paragraph('Fecha de Ingreso', st_lbl),
+             Paragraph(t.fecha_ingreso.strftime('%d/%m/%Y') if t.fecha_ingreso else '—', st_val)],
+        ], colWidths=[W_lbl, W_val, W_lbl, W_val])
+        t_trab.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (0, -1), C_NAVY), ('BACKGROUND', (2, 0), (2, -1), C_NAVY),
+            ('BACKGROUND', (1, 0), (1, -1), C_LIGHT), ('BACKGROUND', (3, 0), (3, -1), C_LIGHT),
+            ('GRID', (0, 0), (-1, -1), 0.8, C_STEEL), ('LEFTPADDING', (0, 0), (-1, -1), 6),
+            ('TOPPADDING', (0, 0), (-1, -1), 4), ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ]))
+
+        filas_det = [
+            _fila('Remuneración básica mensual', _m(f.get('Sueldo Base'))),
+            _fila('Asignación familiar', _m(f.get('Asig. Fam.'))),
+        ]
+        if f.get('Rem. Computables'):
+            filas_det.append(_fila('Remuneraciones computables (promedio)', _m(f.get('Rem. Computables'))))
+        filas_det += [
+            _fila('BASE COMPUTABLE', _m(f.get('Base Computable')), bold=True),
+            _fila('Meses computados en el semestre', f.get('Meses', '')),
+            _fila('Porcentaje aplicado', f.get('Factor', '')),
+            _fila('Gratificación legal', _m(f.get('Gratificación'))),
+            _fila('Bonificación extraordinaria (Ley 30334)', _m(f.get('Bono Ext.'))),
+            _fila('TOTAL A PERCIBIR', _m(f.get('TOTAL')), bold=True),
+        ]
+        destacados = [i for i, (lbl, _) in enumerate(filas_det)
+                      if lbl.text in ('BASE COMPUTABLE', 'TOTAL A PERCIBIR')]
+        estilos = [('BACKGROUND', (0, i), (-1, i), C_LIGHT if i % 2 == 0 else C_WHITE)
+                   for i in range(len(filas_det))]
+        for i in destacados:
+            estilos += [('BACKGROUND', (0, i), (-1, i), colors.HexColor("#D6E4F7")),
+                        ('LINEABOVE', (0, i), (-1, i), 0.8, C_STEEL),
+                        ('LINEBELOW', (0, i), (-1, i), 0.8, C_STEEL)]
+        t_det = Table(filas_det, colWidths=[310, W - 310])
+        t_det.setStyle(TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
+            ('LEFTPADDING', (0, 0), (-1, -1), 8), ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+            ('TOPPADDING', (0, 0), (-1, -1), 4), ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ] + estilos))
+
+        t_firma = Table([[
+            Paragraph(f"Generado: {datetime.date.today().strftime('%d/%m/%Y')}<br/>"
+                      "Documento informativo: la gratificación figura como ingreso en la boleta de pago "
+                      "del mes.", st_foot),
+            Paragraph("___________________________<br/>Firma y Sello del Empleador",
+                      ParagraphStyle('FirmE', fontName='Helvetica', fontSize=7, textColor=C_GRAY,
+                                     alignment=TA_RIGHT, leading=10)),
+        ]], colWidths=[W * 0.6, W * 0.4])
+        t_firma.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'BOTTOM'), ('TOPPADDING', (0, 0), (-1, -1), 0)]))
+
+        elementos += [
+            Spacer(1, 4), t_hdr, Spacer(1, 6),
+            Paragraph("CONSTANCIA DE GRATIFICACIÓN LEGAL", st_tit),
+            Paragraph(f"{semestre_label}  —  Fecha límite de pago: {fecha_limite}", st_per),
+            Spacer(1, 8), t_trab, Spacer(1, 10), t_det, Spacer(1, 24), t_firma, PageBreak(),
+        ]
+
+    if elementos:
+        elementos.pop()  # último PageBreak
+    else:
+        elementos = [Paragraph("No hay gratificaciones para mostrar.",
+                               ParagraphStyle('msg', fontName='Helvetica', fontSize=10))]
+    doc.build(elementos)
+    buf.seek(0)
+    return buf
+
+
 def _get_periodo_cts_from_filas(f: dict) -> str:
     """Extrae el período CTS del campo de período guardado en sesión."""
     return f.get('_periodo_cts', 'NOV-ABR')
@@ -663,6 +807,7 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
         st.session_state['_grati_semestre']    = semestre
         st.session_state['_grati_anio']        = anio
         st.session_state.pop('_grati_mensaje', None)
+        st.session_state.pop('_grati_envios', None)
 
     # ── Resultado y acciones (solo si ya se calculó) ──────────────────────────
     # Se dibuja desde la sesión, fuera del botón "Calcular", para que la tabla no
@@ -721,6 +866,29 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
                            file_name=f"Gratificaciones_{periodo_pago_saved}.pdf",
                            mime="application/pdf", key="dl_grati_pdf", use_container_width=True)
 
+    # Constancia informativa por trabajador (PDF) y su envío por correo.
+    filas_aplica_g = [f for f in filas if f['_aplica'] and f['_monto_grati'] > 0]
+    _sem_label_g = SEMESTRES_GRATI[st.session_state.get('_grati_semestre', 'ENE-JUN')]['label']
+    _anio_g_saved = st.session_state.get('_grati_anio', anio)
+    _etiqueta_g = f"{_sem_label_g} {_anio_g_saved}"
+    ruc_g = st.session_state.get('empresa_activa_ruc', '')
+    dom_g = st.session_state.get('empresa_activa_domicilio', '')
+    rep_g = st.session_state.get('empresa_activa_representante', '')
+    if filas_aplica_g:
+        db_c = SessionLocal()
+        try:
+            buf_const = generar_pdf_constancia_gratificacion(
+                filas_aplica_g, empresa_nombre, ruc_g, dom_g, rep_g,
+                _etiqueta_g, periodo_pago_saved, db_c)
+        finally:
+            db_c.close()
+        st.download_button("📋 Constancias de gratificación (PDF)", data=buf_const,
+                           file_name=f"Constancias_Gratificacion_{periodo_pago_saved}.pdf",
+                           mime="application/pdf", key="dl_grati_const")
+        _render_envio_constancias_grati(
+            empresa_id, empresa_nombre, filas_aplica_g, ya_registrada, _etiqueta_g,
+            periodo_pago_saved, ruc_g, dom_g, rep_g)
+
     if col_c.button("💾 Registrar en Planilla", type="primary",
                      use_container_width=True, key="btn_reg_grati",
                      help=f"Guarda los montos en las variables del período {periodo_pago_saved}"):
@@ -750,6 +918,66 @@ def _render_tab_gratificaciones(empresa_id: int, empresa_nombre: str,
             db2.close()
         if registrado_ok:
             st.rerun()  # redibuja con la marca "Ya registrada" y el historial al día
+
+
+def _render_envio_constancias_grati(empresa_id, empresa_nombre, filas_aplica, registrada,
+                                    etiqueta, periodo_pago, ruc, domicilio, rep):
+    """Envío opcional de la constancia a cada trabajador. Solo se habilita con la
+    gratificación ya registrada, para no enviar montos aún no aprobados."""
+    from core.use_cases.envio_correos import (
+        encriptar_pdf_en_memoria, enviar_constancia_gratificacion_por_correo)
+
+    st.markdown("##### 📧 Envío de constancias por correo (opcional)")
+    if not registrada:
+        st.info("Registre la gratificación en planilla para habilitar el envío de las constancias.")
+        return
+
+    db = SessionLocal()
+    try:
+        ids = [f['_trabajador_id'] for f in filas_aplica]
+        correos = {
+            t.id: (t.correo_electronico or '').strip()
+            for t in db.query(Trabajador).filter(
+                Trabajador.empresa_id == empresa_id, Trabajador.id.in_(ids)).all()
+        }
+        con_correo = [f for f in filas_aplica if correos.get(f['_trabajador_id'])]
+        sin_correo = [f['Trabajador'] for f in filas_aplica if not correos.get(f['_trabajador_id'])]
+        st.caption(f"{len(con_correo)} trabajador(es) con correo registrado. "
+                   "Cada PDF va protegido con el DNI del trabajador como contraseña.")
+        if sin_correo:
+            st.warning("Sin correo en el Maestro de Personal (no se les enviará): " + ", ".join(sin_correo))
+
+        if con_correo and st.button(f"📧 Enviar {len(con_correo)} constancia(s) por correo",
+                                    type="primary", key="btn_enviar_const_grati"):
+            resultados = []
+            progreso = st.progress(0.0, text="Enviando constancias…")
+            for i, f in enumerate(con_correo, start=1):
+                correo = correos[f['_trabajador_id']]
+                try:
+                    pdf = generar_pdf_constancia_gratificacion(
+                        [f], empresa_nombre, ruc, domicilio, rep, etiqueta, periodo_pago, db)
+                    res = enviar_constancia_gratificacion_por_correo(
+                        correo, f['Trabajador'], empresa_nombre,
+                        encriptar_pdf_en_memoria(pdf, str(f['DNI'])), etiqueta)
+                except Exception as e:
+                    res = str(e)
+                resultados.append({
+                    'Trabajador': f['Trabajador'], 'Correo': correo,
+                    'Estado': '✅ Enviado' if res is True else '❌ Error',
+                    'Detalle': '' if res is True else str(res)[:200],
+                })
+                progreso.progress(i / len(con_correo), text=f"Enviando… {i}/{len(con_correo)}")
+            progreso.empty()
+            st.session_state['_grati_envios'] = resultados
+    finally:
+        db.close()
+
+    resultados = st.session_state.get('_grati_envios')
+    if resultados:
+        ok = sum(1 for r in resultados if r['Estado'].startswith('✅'))
+        (st.success if ok == len(resultados) else st.warning)(
+            f"Constancias enviadas: {ok} de {len(resultados)}.")
+        st.dataframe(pd.DataFrame(resultados), use_container_width=True, hide_index=True)
 
 
 def _render_historial_gratificaciones(empresa_id: int, empresa_nombre: str):
@@ -1093,10 +1321,15 @@ def _render_tab_cts(empresa_id: int, empresa_nombre: str,
                     periodo_key_deposito=periodo_key_dep_saved,
                 ).first()
                 if dep and dep.estado == 'DEPOSITADO':
-                    # Un depósito ya efectuado es un hecho contable: no se reescribe.
-                    omitidos_depositados.append(f['Trabajador'])
+                    # Un depósito ya efectuado es un hecho contable: no se reescribe el monto.
+                    # Solo se guarda el detalle (para reimprimir) si coincide con lo depositado.
+                    if not dep.detalle_json and abs((dep.monto or 0) - f['_monto_cts']) < 0.01:
+                        dep.detalle_json = json.dumps(f, default=str)
+                    else:
+                        omitidos_depositados.append(f['Trabajador'])
                     continue
                 if dep:
+                    dep.detalle_json     = json.dumps(f, default=str)
                     dep.base_computable  = f['_base_cts']
                     dep.sexto_grati      = f['_sexto_grati']
                     dep.meses_computados = f['_meses']
@@ -1113,6 +1346,7 @@ def _render_tab_cts(empresa_id: int, empresa_nombre: str,
                         meses_computados=f['_meses'],
                         factor=f['_factor'],
                         monto=f['_monto_cts'],
+                        detalle_json=json.dumps(f, default=str),
                         estado='PENDIENTE',
                     )
                     db3.add(dep)
@@ -1140,6 +1374,32 @@ def _render_tab_cts(empresa_id: int, empresa_nombre: str,
         periodo_key_dep_saved, empresa_ruc, empresa_dom, empresa_rep,
     )
 
+
+def _cargar_deposito_en_pantalla(deps_periodo: list, periodo_key_dep: str) -> int:
+    """Rearma en pantalla el resultado de un depósito ya registrado (con sus PDF, Excel y
+    envío por correo) a partir del detalle guardado. Devuelve cuántas filas cargó."""
+    filas = []
+    for d in deps_periodo:
+        if not d.detalle_json:
+            continue
+        try:
+            filas.append(json.loads(d.detalle_json))
+        except (ValueError, TypeError):
+            continue
+    if not filas:
+        return 0
+    filas.sort(key=lambda f: str(f.get('Trabajador', '')))
+    st.session_state['_cts_filas'] = filas
+    st.session_state['_cts_periodo_key_dep'] = periodo_key_dep
+    st.session_state['_cts_periodo_cts'] = filas[0].get('_periodo_cts', 'MAY-OCT')
+    st.session_state['_cts_anio_dep'] = _anio_from_periodo_key(periodo_key_dep)
+    st.session_state['_cts_grati_pk'] = ''
+    st.session_state['_cts_registrado'] = True
+    st.session_state.pop('_cts_envios', None)
+    return len(filas)
+
+
+def _render_historial_cts(empresa_id: int):
     # ── Historial de depósitos registrados ────────────────────────────────────
     st.markdown("---")
     st.markdown("##### Historial de Depósitos CTS Registrados")
@@ -1168,6 +1428,26 @@ def _render_tab_cts(empresa_id: int, empresa_nombre: str,
                 'Fec. Depósito': d.fecha_deposito.strftime('%d/%m/%Y') if d.fecha_deposito else '—',
             } for d in deps])
             st.dataframe(hist, use_container_width=True, hide_index=True)
+
+            st.markdown("**Ver PDF, Excel y envío por correo de un depósito registrado:**")
+            periodos_hist = list(dict.fromkeys(d.periodo_key_deposito for d in deps))
+            per_ver = st.selectbox("Depósito", periodos_hist, key=f"cts_per_ver_{empresa_id}")
+            deps_ver = [d for d in deps if d.periodo_key_deposito == per_ver]
+            con_detalle = [d for d in deps_ver if d.detalle_json]
+            if con_detalle:
+                if st.button(f"📂 Cargar depósito {per_ver} ({len(con_detalle)} trabajador(es))",
+                             key=f"btn_cargar_cts_{empresa_id}"):
+                    _cargar_deposito_en_pantalla(con_detalle, per_ver)
+                    st.rerun()  # los documentos aparecen arriba, en la sección de resultados
+                if len(con_detalle) < len(deps_ver):
+                    st.caption(f"{len(deps_ver) - len(con_detalle)} trabajador(es) de este depósito "
+                               "no tienen detalle guardado y no aparecerán.")
+            else:
+                st.info(
+                    "Este depósito se registró antes de que el sistema guardara el detalle del cálculo. "
+                    "Para tener sus documentos: calcule el mismo período y presione «Registrar "
+                    "Depósitos». Los montos de depósitos ya efectuados no se modifican."
+                )
 
             st.markdown("**Marcar depósito como realizado:**")
             opciones_pend = list({d.periodo_key_deposito for d in deps if d.estado == 'PENDIENTE'})
@@ -1286,3 +1566,4 @@ def render():
     with tab_cts:
         _render_tab_cts(empresa_id, empresa_nombre,
                         regimen_empresa, fecha_acogimiento)
+        _render_historial_cts(empresa_id)

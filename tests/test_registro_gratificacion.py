@@ -14,6 +14,16 @@ import pytest
 pytest.importorskip("sqlalchemy")
 pytest.importorskip("streamlit")
 
+# PyPDF2 solo se usa para cifrar PDFs al enviar correos; si no está instalado aquí, se simula.
+try:
+    import PyPDF2  # noqa: F401
+except ImportError:
+    import sys
+    import types
+    _stub = types.ModuleType("PyPDF2")
+    _stub.PdfReader = _stub.PdfWriter = object
+    sys.modules["PyPDF2"] = _stub
+
 os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "test_reg_grati.db")
 
 from infrastructure.database import connection  # noqa: E402
@@ -135,3 +145,61 @@ def test_cambiar_de_empresa_borra_los_calculos_en_pantalla():
     for k in ('_grati_filas', '_grati_mensaje', '_cts_filas', '_cts_envios'):
         assert k not in at.session_state
     assert 'otra_cosa' in at.session_state
+
+
+def _fila_grati_completa(trabajador_id):
+    return {
+        'Trabajador': 'TRABAJADOR 1', 'DNI': '11111111', 'Sueldo Base': 3000.0, 'Asig. Fam.': 0.0,
+        'Rem. Computables': 0.0, 'Base Computable': 3000.0, 'Factor': '100%', 'Meses': 6,
+        'Gratificación': 3000.0, 'Bono Ext.': 270.0, 'TOTAL': 3270.0,
+        '_trabajador_id': trabajador_id, '_monto_grati': 3000.0, '_aplica': True,
+        '_concepto_key': rg.CONCEPTO_GRATI,
+    }
+
+
+def test_constancia_gratificacion_genera_una_pagina_por_trabajador(db):
+    from presentation.views.gratificaciones_cts import generar_pdf_constancia_gratificacion
+    import re
+
+    db.add(m.Trabajador(id=11, empresa_id=1, num_doc="22222222", nombres="OTRO TRABAJADOR",
+                        sueldo_base=2000.0, situacion="ACTIVO", tipo_contrato="PLANILLA"))
+    db.commit()
+    f2 = {**_fila_grati_completa(11), 'Trabajador': 'OTRO TRABAJADOR'}
+    buf = generar_pdf_constancia_gratificacion(
+        [_fila_grati_completa(10), f2], "EMPRESA 1", "20000000001", "", "",
+        "Julio – Diciembre 2026", "12-2026", db)
+    assert buf.getvalue().startswith(b"%PDF")
+    assert len(re.findall(rb"/Type\s*/Page\b", buf.getvalue())) == 2
+
+
+def test_cts_registrado_se_puede_cargar_sin_recalcular(db):
+    from streamlit.testing.v1 import AppTest
+
+    fila = {
+        'Trabajador': 'TRABAJADOR 1', 'DNI': '11111111', 'Sueldo Base': 3000.0, 'Asig. Fam.': 0.0,
+        'Rem. Computables': 0.0, 'Días no comp.': 0, 'Grati Ref.': 3000.0, 'Fuente': 'planilla',
+        '1/6 Grati': 500.0, 'Base CTS': 3500.0, 'Factor': '100%', 'Meses': 6, 'Depósito CTS': 1750.0,
+        'Período': 'MAY 2026 – OCT 2026', 'Observaciones': '',
+        '_trabajador_id': 10, '_sueldo_usado': 3000.0, '_extras': 0.0, '_dias_no_comp': 0,
+        '_dias_sueltos': 0, '_monto_cts': 1750.0, '_base_cts': 3500.0, '_sexto_grati': 500.0,
+        '_meses': 6, '_factor': 1.0, '_aplica': True, '_grati_val': 3000.0,
+        '_grati_fuente': 'planilla', '_regimen_trab': 'Régimen General', '_periodo_cts': 'MAY-OCT',
+    }
+    db.add(m.DepositoCTS(empresa_id=1, trabajador_id=10, periodo_label="MAY 2026 – OCT 2026",
+                         periodo_key_deposito="11-2026", base_computable=3500.0, sexto_grati=500.0,
+                         meses_computados=6, factor=1.0, monto=1750.0, estado="PENDIENTE",
+                         detalle_json=json.dumps(fila)))
+    db.commit()
+
+    at = AppTest.from_function(_app, default_timeout=60)
+    at.session_state['empresa_activa_id'] = 1
+    at.session_state['empresa_activa_nombre'] = "EMPRESA 1"
+    at.run()
+    assert not at.exception
+    assert not at.session_state['_cts_filas'] if '_cts_filas' in at.session_state else True
+    assert any("Historial de Depósitos CTS" in md.value for md in at.markdown)  # visible sin calcular
+
+    at.button(key="btn_cargar_cts_1").click().run()
+    assert not at.exception
+    assert at.session_state['_cts_filas'][0]['_monto_cts'] == 1750.0
+    assert any("depósitos registrados" in c.value for c in at.caption)

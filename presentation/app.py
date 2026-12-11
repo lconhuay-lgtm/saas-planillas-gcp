@@ -259,6 +259,8 @@ if not st.session_state.get('_tablas_verificadas'):
             "ALTER TABLE liquidaciones_cese ADD COLUMN IF NOT EXISTS monto_grati_anterior FLOAT DEFAULT 0",
             "ALTER TABLE liquidaciones_cese ADD COLUMN IF NOT EXISTS monto_bono_anterior FLOAT DEFAULT 0",
             "ALTER TABLE liquidaciones_cese ADD COLUMN IF NOT EXISTS periodo_grati_anterior_ref VARCHAR(20)",
+            # CTS: fila completa del cálculo, para reimprimir liquidaciones sin recalcular
+            "ALTER TABLE depositos_cts ADD COLUMN IF NOT EXISTS detalle_json TEXT",
         ]
         with engine.connect() as _conn:
             for _sql in _migraciones:

@@ -385,6 +385,9 @@ class DepositoCTS(Base):
     fecha_deposito       = Column(Date, nullable=True)
     banco_cts            = Column(String(100), nullable=True)
     cuenta_cts           = Column(String(100), nullable=True)
+    # Fila completa del cálculo (sueldo, asignación, grati de referencia, etc.) para poder
+    # reimprimir la liquidación sin recalcular. Nulo en depósitos registrados antes de este campo.
+    detalle_json         = Column(Text, nullable=True)
     fecha_registro       = Column(DateTime, default=datetime.now)
 
     empresa    = relationship('Empresa')
