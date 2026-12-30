@@ -29,6 +29,7 @@ import pandas as pd
 from infrastructure.database.models import PlanillaMensual, Concepto, ConfiguracionContable
 from core.domain import seguros_empleador as seg_emp
 from core.use_cases import numeracion_vouchers as _nv
+from core.use_cases.registro_gratificacion import PREFIJO_DSCTO_PAGADA
 
 # Marcador de versión — súbelo cada vez que se corrija algo en este archivo, para poder
 # confirmar en pantalla (pestaña Asiento Contable) si el código desplegado es el último.
@@ -73,6 +74,9 @@ def _es_descuento_ya_manejado(nombre: str) -> bool:
     """True si esta clave de desglose_descuentos ya tiene su propio tratamiento contable
     (informativo, ajuste de auditoría, retención 5ta, o detalle de AFP/ONP) y NO debe
     pasar por el flujo genérico de 'descuento dinámico -> cuenta de Préstamos'."""
+    # La gratificación ya depositada se salda contra "Gratificación por pagar" (no es préstamo)
+    if nombre.startswith(PREFIJO_DSCTO_PAGADA):
+        return True
     if nombre in _DESCUENTOS_ESPECIALES or nombre == "Aporte ONP":
         return True
     return nombre.startswith(_PREFIJOS_DETALLE_PENSION)
@@ -513,7 +517,11 @@ def generar_asiento_planilla(db, empresa_id, periodo_key):
         # Remuneraciones por Pagar: es el pasivo contra el que se pagó/provisionó. Si las deducciones
         # del trabajador superaran lo demás, el faltante se toma de este crédito (siempre cuadra).
         if g_pag and monto_remun_pagar > 0:
-            credito_grati = round(min(g_pag["pagado"], monto_remun_pagar), 2)
+            # Si el pago se confirmó, se salda exactamente lo depositado; el resto queda en
+            # Remuneraciones por Pagar, que así coincide con el neto de la boleta.
+            depositado = sum(float(v or 0) for k, v in descuentos.items()
+                             if k.startswith(PREFIJO_DSCTO_PAGADA))
+            credito_grati = round(min(depositado or g_pag["pagado"], monto_remun_pagar), 2)
             filas.append(_fila(11, 1, fecha_asiento, getattr(cfg, _pg.CUENTA_PASIVO, ''),
                                 0.0, credito_grati, num_doc_asiento, _glosa_g,
                                 cod_prov_clie=dni, ruc=dni, r_social=nombre))

@@ -13,6 +13,7 @@ from infrastructure.database.connection import SessionLocal
 from infrastructure.database.models import Trabajador, Concepto, ParametroLegal, VariablesMes, PlanillaMensual, Prestamo, CuotaPrestamo, Empresa as EmpresaModel
 from core.use_cases.calculo_honorarios import calcular_recibo_honorarios
 from core.use_cases.calculo_beneficios_sociales import factor_grati_aplicable, tasa_bono_extraordinario
+from core.use_cases.registro_gratificacion import pago_confirmado, PREFIJO_DSCTO_PAGADA
 from core.domain import seguros_empleador as seg_emp
 from core.use_cases.generador_reportes_calculo import (
     generar_excel_sabana, generar_pdf_sabana, generar_pdf_quinta,
@@ -718,6 +719,18 @@ def _calcular_fila_trabajador(row, p, horas_jornada, mes_calc, anio_calc, mes_id
 
     neto_pagar = h['ingresos_totales'] - pen['total_pension'] - aj_afp - retencion_quinta - descuentos_manuales
 
+    # Gratificación ya depositada (confirmada en Gratificaciones y CTS): sigue figurando como
+    # ingreso (bases de 5ta, PLAME, asiento) y se descuenta para que el neto sea solo lo que
+    # falta depositar a fin de mes.
+    grati_pagada, fecha_pago_grati = pago_confirmado(conceptos_manuales)
+    if h['monto_grati'] <= 0:
+        grati_pagada = 0.0
+    if grati_pagada > 0:
+        desglose_descuentos[f"{PREFIJO_DSCTO_PAGADA} el {fecha_pago_grati}"] = grati_pagada
+        neto_pagar -= grati_pagada
+        if neto_pagar < 0:
+            obs_trab.append("NETO NEGATIVO: los descuentos superan lo que queda por pagar; revisar")
+
     # --- FILA DE LA SÁBANA CORPORATIVA ---
     fila = {
         "DNI": dni_trabajador,
@@ -735,6 +748,7 @@ def _calcular_fila_trabajador(row, p, horas_jornada, mes_calc, anio_calc, mes_id
         "Ajuste AFP": round(aj_afp, 2),
         "Ret. 5ta Cat.": float(retencion_quinta),
         "Dsctos/Faltas": round(descuentos_manuales, 2),
+        "Grati Pagada": grati_pagada,  # se quita de la sábana si nadie la tiene
         "NETO A PAGAR": round(neto_pagar, 2),
         "Aporte Seg. Social": round(aporte_essalud, 2),
         # Alias para compatibilidad con boletas (leen 'EsSalud Patronal')
@@ -765,7 +779,7 @@ def _calcular_fila_trabajador(row, p, horas_jornada, mes_calc, anio_calc, mes_id
         # {VIDA_LEY|SCTR_SALUD|SCTR_PENSION: {etiqueta, entidad, codigo, monto}} — vacío si no aplica
         "aportes_empleador": aportes_empleador,
         "ingresos": h['desglose_ingresos'], "descuentos": desglose_descuentos,
-        "totales": {"ingreso": h['ingresos_totales'], "descuento": (pen['total_pension'] + aj_afp + retencion_quinta + descuentos_manuales), "neto": neto_pagar},
+        "totales": {"ingreso": h['ingresos_totales'], "descuento": (pen['total_pension'] + aj_afp + retencion_quinta + descuentos_manuales + grati_pagada), "neto": neto_pagar},
         "quinta": {
             "rem_previa": qta['rem_previa_historica'], "ret_previa": qta['retencion_previa_historica'],
             "base_mes": h['base_quinta_mes'], "meses_restantes": qta['meses_restantes'],
@@ -921,6 +935,8 @@ def _render_planilla_tab(empresa_id, empresa_nombre, mes_seleccionado, anio_sele
                     auditoria_data[fila['DNI']] = auditoria_row
 
             df_resultados = pd.DataFrame(resultados).fillna(0.0)
+            if "Grati Pagada" in df_resultados.columns and not df_resultados["Grati Pagada"].any():
+                df_resultados = df_resultados.drop(columns=["Grati Pagada"])
             
             # --- FILA DE TOTALES DINÁMICA ---
             cols_texto = {"N°", "DNI", "Apellidos y Nombres", "Sist. Pensión", "Seg. Social", "Banco", "N° Cuenta", "CCI", "Observaciones"}

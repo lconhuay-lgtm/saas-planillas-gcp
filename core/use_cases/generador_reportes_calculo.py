@@ -814,6 +814,8 @@ def _bucket_descuentos_tesoreria(desglose_descuentos: dict) -> dict:
     buckets = {k: 0.0 for k in _DSCTO_BUCKETS_ORDEN}
     for nombre, monto in (desglose_descuentos or {}).items():
         monto = float(monto or 0.0)
+        if nombre.startswith("Gratificación pagada"):
+            continue  # tiene su propia columna "Grati Pagada"
         if nombre in ("Faltas", "Tardanzas"):
             buckets["Faltas y Tardanzas"] += monto
         else:
@@ -925,6 +927,10 @@ def generar_pdf_tesoreria(df_planilla, df_loc, empresa_nombre, periodo_key, audi
             headers_p += dscto_buckets
         elif has_dscto:
             headers_p.append("Otros Dsctos")
+        has_grati_pag = ("Grati Pagada" in df_plan_data.columns
+                         and df_plan_data["Grati Pagada"].sum() > 0)
+        if has_grati_pag:
+            headers_p.append("Grati Pagada")
         headers_p += ["NETO A PAGAR", "Banco"]
         if has_bank_p:
             headers_p += ["N° Cuenta", "CCI"]
@@ -978,6 +984,10 @@ def generar_pdf_tesoreria(df_planilla, df_loc, empresa_nombre, periodo_key, audi
                 vd = float(row.get("Dsctos/Faltas", 0.0) or 0.0)
                 fila.append(f"{vd:,.2f}")
                 tot_p["Otros Dsctos"] = tot_p.get("Otros Dsctos", 0.0) + vd
+            if has_grati_pag:
+                vg = float(row.get("Grati Pagada", 0.0) or 0.0)
+                fila.append(f"{vg:,.2f}")
+                tot_p["Grati Pagada"] = tot_p.get("Grati Pagada", 0.0) + vg
             fila += [f"{neto:,.2f}", str(row.get("Banco", "") or "")]
             if has_bank_p:
                 fila += [str(row.get("N° Cuenta", "") or ""), str(row.get("CCI", "") or "")]
@@ -996,6 +1006,8 @@ def generar_pdf_tesoreria(df_planilla, df_loc, empresa_nombre, periodo_key, audi
                 tot_fila.append(f"{tot_p.get(bcol, 0.0):,.2f}")
         elif has_dscto:
             tot_fila.append(f"{tot_p.get('Otros Dsctos', 0.0):,.2f}")
+        if has_grati_pag:
+            tot_fila.append(f"{tot_p.get('Grati Pagada', 0.0):,.2f}")
         tot_fila += [f"{tot_p.get('NETO A PAGAR', 0.0):,.2f}", ""]
         if has_bank_p:
             tot_fila += ["", ""]

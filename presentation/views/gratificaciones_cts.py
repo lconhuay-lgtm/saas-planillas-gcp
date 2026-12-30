@@ -38,6 +38,8 @@ from core.use_cases.calculo_beneficios_sociales import (
 from core.use_cases.registro_gratificacion import (
     registrar_gratificaciones,
     historial_gratificaciones,
+    confirmar_pago,
+    anular_pago,
 )
 from infrastructure.repositories.repo_beneficios import (
     cargar_parametro_vigente,
@@ -1015,6 +1017,8 @@ def _render_historial_gratificaciones(empresa_id: int, empresa_nombre: str):
         'Gratificación':  h['monto'],
         'Registrada el':  h['fecha'] or '—',
         'Registrada por': h['usuario'] or '—',
+        'Depositado':     h['pago_monto'],
+        'Fecha de pago':  h['pago_fecha'] or 'Pendiente',
     } for h in filas])
     st.dataframe(df, use_container_width=True, hide_index=True)
     st.download_button(
@@ -1023,6 +1027,65 @@ def _render_historial_gratificaciones(empresa_id: int, empresa_nombre: str):
         file_name=f"Gratificaciones_registradas_{periodo}.xlsx",
         key="dl_grati_hist",
     )
+    _render_confirmacion_pago(empresa_id, periodo, filas, estado)
+
+
+def _render_confirmacion_pago(empresa_id: int, periodo: str, filas: list, estado: str):
+    """Confirma que la gratificación ya se depositó, para que la planilla del mes la descuente."""
+    st.markdown("##### 💰 Confirmación de pago")
+    pendientes = [h for h in filas if h['pago_monto'] <= 0]
+    confirmados = len(filas) - len(pendientes)
+    if confirmados:
+        st.success(
+            f"Pago confirmado para {confirmados} trabajador(es). La boleta de {periodo} mostrará "
+            "la gratificación como ingreso y la descontará como ya pagada."
+        )
+    if estado == 'CERRADA':
+        st.warning(
+            f"La planilla de {periodo} está CERRADA. Para confirmar o anular pagos, un Supervisor "
+            "debe reabrirla; después hay que volver a calcularla y cerrarla."
+        )
+        return
+
+    if pendientes:
+        st.caption("Confirme solo lo que YA se depositó. Si a alguien se le depositó un monto "
+                   "distinto, corríjalo en la columna «Monto depositado».")
+        editado = st.data_editor(
+            pd.DataFrame([{
+                'Trabajador': h['trabajador'], 'Gratificación + bono': h['total'],
+                'Monto depositado': h['total'],
+            } for h in pendientes]),
+            disabled=['Trabajador', 'Gratificación + bono'], hide_index=True,
+            use_container_width=True, key=f"grati_pago_editor_{empresa_id}_{periodo}",
+        )
+        mes, anio = int(periodo[:2]), int(periodo[3:])
+        fecha = st.date_input("Fecha del depósito", value=datetime.date(anio, mes, 15),
+                              format="DD/MM/YYYY", key=f"grati_pago_fecha_{empresa_id}_{periodo}")
+        if st.button(f"✅ Confirmar pago de {len(pendientes)} gratificación(es)", type="primary",
+                     key=f"btn_conf_grati_{empresa_id}"):
+            montos = {h['trabajador_id']: m
+                      for h, m in zip(pendientes, editado['Monto depositado'].tolist())}
+            _aplicar_pago(lambda db: confirmar_pago(
+                db, empresa_id, periodo, montos, fecha, st.session_state.get('usuario_logueado')))
+    if confirmados:
+        if st.button("↩️ Anular confirmación de este período", key=f"btn_anular_grati_{empresa_id}"):
+            _aplicar_pago(lambda db: anular_pago(db, empresa_id, periodo))
+    if estado:
+        st.info(f"La planilla de {periodo} ya estaba calculada: después de confirmar o anular, "
+                "vuelva a calcularla en «Cálculo de Planilla».")
+
+
+def _aplicar_pago(accion):
+    db = SessionLocal()
+    try:
+        accion(db)
+    except Exception as e:
+        db.rollback()
+        st.error(str(e))
+        return
+    finally:
+        db.close()
+    st.rerun()
 
 
 # ── Tab 2: CTS ────────────────────────────────────────────────────────────────

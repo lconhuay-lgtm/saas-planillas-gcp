@@ -219,3 +219,74 @@ def test_nombre_en_pdf_no_repite_apellidos():
     assert n(T(nombres="ROXANA SALAS RIVERA", apellido_paterno="SALAS",
                apellido_materno="RIVERA")) == "ROXANA SALAS RIVERA"
     assert n(T(nombres="JUAN PEREZ", apellido_paterno=None, apellido_materno=None)) == "JUAN PEREZ"
+
+
+def test_confirmar_pago_valida_bloquea_cambios_y_se_puede_anular(db):
+    rg.registrar_gratificaciones(db, 1, "12-2026", [_fila(10, 3000.0)])
+    fecha = datetime.date(2026, 12, 15)
+
+    with pytest.raises(ValueError, match="no superar"):
+        rg.confirmar_pago(db, 1, "12-2026", {10: 5000.0}, fecha)
+    assert rg.confirmar_pago(db, 1, "12-2026", {10: 3270.0}, fecha, "ana") == 1
+
+    (h,) = rg.historial_gratificaciones(db, 1)
+    assert (h['total'], h['pago_monto'], h['pago_fecha']) == (3270.0, 3270.0, "15/12/2026")
+    with pytest.raises(ValueError, match="pago confirmado"):
+        rg.registrar_gratificaciones(db, 1, "12-2026", [_fila(10, 2000.0)])
+
+    assert rg.anular_pago(db, 1, "12-2026") == 1
+    assert rg.historial_gratificaciones(db, 1)[0]['pago_monto'] == 0.0
+
+    db.add(m.PlanillaMensual(empresa_id=1, periodo_key="12-2026", estado="CERRADA",
+                             resultado_json="[]", auditoria_json="{}"))
+    db.commit()
+    with pytest.raises(ValueError, match="CERRADA"):
+        rg.confirmar_pago(db, 1, "12-2026", {10: 3270.0}, fecha)
+
+
+def test_tesoreria_no_cuenta_la_grati_pagada_como_prestamo():
+    from core.use_cases.generador_reportes_calculo import _bucket_descuentos_tesoreria
+    from core.use_cases.generador_asiento_contable import _es_descuento_ya_manejado
+
+    clave = f"{rg.PREFIJO_DSCTO_PAGADA} el 15/12/2026"
+    assert sum(_bucket_descuentos_tesoreria({clave: 3270.0}).values()) == 0
+    assert _es_descuento_ya_manejado(clave)
+
+
+def _app_planilla():
+    from presentation.views import calculo_mensual
+    calculo_mensual._render_planilla_tab(1, "EMPRESA 1", "12 - Diciembre", 2026, "12-2026", 12)
+
+
+def test_planilla_descuenta_la_grati_ya_depositada(db):
+    from streamlit.testing.v1 import AppTest
+
+    p = _parametros(1)
+    ceros = {c.name: 0.0 for c in m.ParametroLegal.__table__.columns
+             if c.type.python_type is float and c.default is None}
+    p = {**ceros, **p}
+    p.update(periodo_key="12-2026", uit=5500.0, tasa_essalud=9.0, tasa_onp=13.0, tasa_eps=6.75)
+    db.add(m.ParametroLegal(**p))
+    db.add(m.Concepto(empresa_id=1, nombre=rg.CONCEPTO_GRATI, tipo="INGRESO"))
+    db.commit()
+    rg.registrar_gratificaciones(db, 1, "12-2026", [_fila(10, 3000.0)])
+
+    def _calcular():
+        at = AppTest.from_function(_app_planilla, default_timeout=60)
+        at.session_state['empresa_activa_regimen'] = "Régimen General"
+        at.run()
+        next(b for b in at.button if "Ejecutar Motor" in b.label).click().run()
+        assert not at.exception, at.exception
+        return at.session_state['res_planilla'], at.session_state['auditoria_data']['11111111']
+
+    antes, _ = _calcular()
+    assert "Grati Pagada" not in antes.columns
+
+    rg.confirmar_pago(db, 1, "12-2026", {10: 3270.0}, datetime.date(2026, 12, 15))
+    despues, aud = _calcular()
+
+    assert despues.iloc[0]["Grati Pagada"] == 3270.0
+    assert despues.iloc[0]["TOTAL BRUTO"] == antes.iloc[0]["TOTAL BRUTO"]
+    assert despues.iloc[0]["NETO A PAGAR"] == pytest.approx(antes.iloc[0]["NETO A PAGAR"] - 3270.0)
+    assert aud["ingresos"]["Gratificación"] == 3000.0
+    assert aud["descuentos"]["Gratificación pagada el 15/12/2026"] == 3270.0

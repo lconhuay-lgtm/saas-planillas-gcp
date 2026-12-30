@@ -314,3 +314,20 @@ def test_semestre_desde_la_referencia_de_la_liquidacion():
     assert pg.semestre_desde_ref(None, datetime.date(2026, 3, 1)) == ("ENE-JUN", 2026)   # respaldo por fecha
     assert pg.semestre_pagado_en(7) == "ENE-JUN" and pg.semestre_pagado_en(12) == "JUL-DIC"
     assert pg.semestre_pagado_en(5) is None
+
+
+def test_grati_ya_depositada_no_va_a_prestamos_y_el_asiento_cuadra(db):
+    """Con el pago confirmado, lo depositado queda en "Gratificación por pagar" (se salda con
+    el egreso del banco) y en Remuneraciones por Pagar solo queda el neto de fin de mes."""
+    _config(db)
+    _planilla(db, "12-2026", con_grati=3000.0, con_bono=270.0)
+    plan = db.query(m.PlanillaMensual).filter_by(periodo_key="12-2026").one()
+    aud = json.loads(plan.auditoria_json)
+    aud[DNI_A]["descuentos"] = {"Gratificación pagada el 15/12/2026": 3270.0}
+    plan.auditoria_json = json.dumps(aud)
+    db.commit()
+
+    df = _excel(generar_asiento_planilla(db, db.empresa_id, "12-2026"))
+    assert _totales(df, "415101") == (0.0, 3270.0)
+    assert _totales(df, "411101") == (0.0, 2610.0)   # 3000 − 13 % ONP: el neto de la boleta
+    assert _cuadra(df)
