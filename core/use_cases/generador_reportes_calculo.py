@@ -28,6 +28,8 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT, TA_LEFT
 
+from core.domain import seguros_empleador as seg_emp
+
 _MESES_ES_CALC = {
     "01": "Enero", "02": "Febrero", "03": "Marzo", "04": "Abril",
     "05": "Mayo", "06": "Junio", "07": "Julio", "08": "Agosto",
@@ -146,8 +148,12 @@ def generar_excel_sabana(df, empresa_nombre, periodo, empresa_ruc=""):
     buffer.seek(0)
     return buffer
 
-def generar_pdf_sabana(df, empresa_nombre, periodo, empresa_ruc="", empresa_regimen=""):
-    """Genera la sábana principal de planilla — ajustada a hoja, sin overflow."""
+def generar_pdf_sabana(df, empresa_nombre, periodo, empresa_ruc="", empresa_regimen="", auditoria_data=None):
+    """Genera la sábana principal de planilla — ajustada a hoja, sin overflow.
+
+    `auditoria_data` (opcional): snapshot de auditoría de la planilla; si se pasa, el
+    resumen incluye los seguros a cargo del empleador (Vida Ley / SCTR). Sin él, el
+    reporte sale exactamente como antes."""
     periodo_texto = _periodo_legible_calc(periodo)
 
     # 1. Excluir columnas internas/duplicadas y datos bancarios (exclusivos del Reporte Tesorería)
@@ -309,6 +315,21 @@ def generar_pdf_sabana(df, empresa_nombre, periodo, empresa_ruc="", empresa_regi
 
     if aporte_seg_total > 0:
         resumen_data.append(["TOTAL SEGURIDAD SOCIAL (A PAGAR SUNAT)", "", f"S/ {aporte_seg_total:,.2f}"])
+
+    # Seguros a cargo del empleador (Vida Ley / SCTR): se pagan a la aseguradora, EPS, ONP
+    # o EsSalud según cada contrato — no a SUNAT — por eso van en su propio subtotal,
+    # agrupados por entidad. No forman parte de las retenciones a declarar.
+    resumen_seguros = seg_emp.resumen_por_seguro_entidad(auditoria_data)
+    if resumen_seguros:
+        resumen_data.append(["", "", ""])
+        total_seguros_emp = 0.0
+        for _s, _ent, _n, _tot in resumen_seguros:
+            _nom_ent = seg_emp.ENTIDAD_CORTA.get(_ent, _ent)
+            _etq = seg_emp.ETIQUETAS[_s].upper()
+            _txt = _etq if _s == seg_emp.VIDA_LEY else f"{_etq} - {_nom_ent.upper()}"
+            resumen_data.append([f"APORTE {_txt} (EMPLEADOR)", f"{_n} trabajador(es)", f"{_tot:,.2f}"])
+            total_seguros_emp += _tot
+        resumen_data.append(["TOTAL SEGUROS A CARGO DEL EMPLEADOR", "", f"S/ {total_seguros_emp:,.2f}"])
 
     t_res = Table(resumen_data, colWidths=[250, 150, 150])
     estilos_res = [
@@ -793,6 +814,8 @@ def _bucket_descuentos_tesoreria(desglose_descuentos: dict) -> dict:
     buckets = {k: 0.0 for k in _DSCTO_BUCKETS_ORDEN}
     for nombre, monto in (desglose_descuentos or {}).items():
         monto = float(monto or 0.0)
+        if nombre.startswith("Gratificación pagada"):
+            continue  # tiene su propia columna "Grati Pagada"
         if nombre in ("Faltas", "Tardanzas"):
             buckets["Faltas y Tardanzas"] += monto
         else:
@@ -904,6 +927,10 @@ def generar_pdf_tesoreria(df_planilla, df_loc, empresa_nombre, periodo_key, audi
             headers_p += dscto_buckets
         elif has_dscto:
             headers_p.append("Otros Dsctos")
+        has_grati_pag = ("Grati Pagada" in df_plan_data.columns
+                         and df_plan_data["Grati Pagada"].sum() > 0)
+        if has_grati_pag:
+            headers_p.append("Grati Pagada")
         headers_p += ["NETO A PAGAR", "Banco"]
         if has_bank_p:
             headers_p += ["N° Cuenta", "CCI"]
@@ -957,6 +984,10 @@ def generar_pdf_tesoreria(df_planilla, df_loc, empresa_nombre, periodo_key, audi
                 vd = float(row.get("Dsctos/Faltas", 0.0) or 0.0)
                 fila.append(f"{vd:,.2f}")
                 tot_p["Otros Dsctos"] = tot_p.get("Otros Dsctos", 0.0) + vd
+            if has_grati_pag:
+                vg = float(row.get("Grati Pagada", 0.0) or 0.0)
+                fila.append(f"{vg:,.2f}")
+                tot_p["Grati Pagada"] = tot_p.get("Grati Pagada", 0.0) + vg
             fila += [f"{neto:,.2f}", str(row.get("Banco", "") or "")]
             if has_bank_p:
                 fila += [str(row.get("N° Cuenta", "") or ""), str(row.get("CCI", "") or "")]
@@ -975,6 +1006,8 @@ def generar_pdf_tesoreria(df_planilla, df_loc, empresa_nombre, periodo_key, audi
                 tot_fila.append(f"{tot_p.get(bcol, 0.0):,.2f}")
         elif has_dscto:
             tot_fila.append(f"{tot_p.get('Otros Dsctos', 0.0):,.2f}")
+        if has_grati_pag:
+            tot_fila.append(f"{tot_p.get('Grati Pagada', 0.0):,.2f}")
         tot_fila += [f"{tot_p.get('NETO A PAGAR', 0.0):,.2f}", ""]
         if has_bank_p:
             tot_fila += ["", ""]
